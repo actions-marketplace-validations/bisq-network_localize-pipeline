@@ -1,12 +1,14 @@
-FROM golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS gh-builder
+FROM golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS go-base
+
+FROM go-base AS gh-builder
 
 ARG GH_VERSION=2.96.0
 ARG GH_COMMIT=b300f2ec7ec9dc9addc39b2ad88c54097ded7ca0
 ARG GRPC_VERSION=1.83.2
 ARG COMPRESS_VERSION=1.18.7
 ARG X_MOD_VERSION=0.41.0
-ARG X_TEXT_VERSION=0.42.0
-ARG X_NET_VERSION=0.60.0
+ARG X_TEXT_VERSION=0.43.0
+ARG X_NET_VERSION=0.62.0
 ENV CGO_ENABLED=0
 
 WORKDIR /src/gh
@@ -32,12 +34,12 @@ RUN go version -m /out/gh > /tmp/gh-buildinfo && \
     grep -E "golang[.]org/x/net[[:space:]]+v${X_NET_VERSION}([[:space:]]|$)" \
         /tmp/gh-buildinfo
 
-FROM golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS yq-builder
+FROM go-base AS yq-builder
 
 ARG YQ_VERSION=4.53.3
 ARG YQ_COMMIT=1b9b4ac5187171d2e5e3129be0cfa827c7f9d53d
-ARG X_TEXT_VERSION=0.42.0
-ARG X_NET_VERSION=0.60.0
+ARG X_TEXT_VERSION=0.43.0
+ARG X_NET_VERSION=0.62.0
 ENV CGO_ENABLED=0
 
 WORKDIR /src/yq
@@ -54,13 +56,13 @@ RUN /out/yq --version && \
     grep -E "golang[.]org/x/net[[:space:]]+v${X_NET_VERSION}([[:space:]]|$)" \
         /tmp/yq-buildinfo
 
-FROM golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS tx-builder
+FROM go-base AS tx-builder
 
 ARG TX_VERSION=1.6.17
 ARG TX_COMMIT=30dac142446db7bd1919894e9eb93545f58cc980
 ARG GO_GIT_VERSION=5.19.2
-ARG X_CRYPTO_VERSION=0.57.0
-ARG X_NET_VERSION=0.60.0
+ARG X_CRYPTO_VERSION=0.58.0
+ARG X_NET_VERSION=0.62.0
 ENV CGO_ENABLED=0
 
 WORKDIR /src/tx
@@ -82,7 +84,7 @@ RUN /out/tx --version && \
     grep -E "golang[.]org/x/net[[:space:]]+v${X_NET_VERSION}([[:space:]]|$)" \
         /tmp/tx-buildinfo
 
-FROM golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS gosu-builder
+FROM go-base AS gosu-builder
 
 ARG GOSU_VERSION=1.19
 ARG GOSU_COMMIT=6456aaa0f3c854d199d0f037f068eb97515b7513
@@ -108,25 +110,27 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV PYTHONUNBUFFERED=1
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install system dependencies, add repositories, and clean up in a single layer.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        gnupg \
-        software-properties-common && \
-    add-apt-repository ppa:deadsnakes/ppa && \
-    apt-get update && \
+# The Ubuntu base lacks CA certificates until its first package install.
+COPY --from=go-base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+# Install system dependencies and clean up in a single layer. Every package,
+# Python included, comes from the Ubuntu archive of the pinned base image.
+# The build adds no PPA, so a Launchpad outage cannot block it.
+RUN sed -i 's|^URIs: http://|URIs: https://|' /etc/apt/sources.list.d/ubuntu.sources && \
+    apt-get update --error-on=any && \
+    apt-get install -y --no-install-recommends --only-upgrade \
+        apt \
+        libapt-pkg6.0t64 && \
     apt-get install -y --no-install-recommends \
         build-essential \
+        ca-certificates \
+        curl \
         git \
+        gnupg \
         jq \
-        python3.11 \
-        python3.11-venv \
-        python3-pip \
-        openssh-client && \
-    apt-get remove -y software-properties-common && \
-    apt-get autoremove -y && \
+        openssh-client \
+        python3.12 \
+        python3.12-venv && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -147,8 +151,13 @@ RUN gosu --version
 RUN groupadd --gid 9999 appuser && \
     useradd --uid 9999 --gid 9999 --shell /bin/bash --create-home appuser
 
-# Make python3.11 the default python3
-RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
+# Ubuntu marks its Python as externally managed (PEP 668), so dependencies go
+# into a virtual environment. Putting it first on PATH makes every `python3`
+# call in the image and its scripts use it. --copies keeps a real interpreter
+# in the venv: code that resolves sys.executable, such as the Guardian sandbox
+# runner, would otherwise reach /usr/bin/python3.12 without the dependencies.
+RUN python3.12 -m venv --copies /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
 
 # Private deploy and GPG keys are mounted as runtime secrets and installed by
 # docker-entrypoint.sh so they never persist in image layers.
@@ -160,7 +169,7 @@ WORKDIR /app
 
 # Copy source and install python dependencies
 COPY requirements.txt .
-RUN python3.11 -m pip install --no-cache-dir -r requirements.txt
+RUN python3 -m pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # COPY preserves checkout modes, including root-only files from umask 077.
@@ -171,7 +180,7 @@ RUN chmod -R a+rX /app && \
 
 # A root-only smoke check misses unreadable modules after privilege drop.
 # This requires neither runtime credentials nor a model call.
-RUN gosu appuser python3.11 -m localize.cli --help
+RUN gosu appuser python3 -m localize.cli --help
 
 # Set entrypoint
 ENTRYPOINT ["/app/docker/docker-entrypoint.sh"]
@@ -182,3 +191,19 @@ RUN chmod 644 /etc/ssh/ssh_known_hosts
 
 # Default command is the orchestration script so bare docker run uses PR gating.
 CMD ["/app/update-translations.sh"]
+
+# Marks this pipeline's images, so scripts/docker-cleanup.sh prunes only its own
+# dangling images and never another project's on a shared host. Keep the value
+# in sync with that script and docker/docker-compose.yml.
+LABEL network.bisq.localize-pipeline.cleanup="true"
+
+# scripts/deploy-build.sh sets this only after proving that the commit is
+# merged into upstream main. docker-entrypoint.sh refuses to run without it.
+# Declared last so a new commit does not invalidate earlier cached layers.
+ARG LOCALIZE_SOURCE_COMMIT=""
+LABEL org.opencontainers.image.revision="${LOCALIZE_SOURCE_COMMIT}"
+RUN rm -f /app/.source-commit && \
+    if [ -n "${LOCALIZE_SOURCE_COMMIT}" ]; then \
+        printf '%s\n' "${LOCALIZE_SOURCE_COMMIT}" > /app/.source-commit && \
+        chmod 644 /app/.source-commit; \
+    fi

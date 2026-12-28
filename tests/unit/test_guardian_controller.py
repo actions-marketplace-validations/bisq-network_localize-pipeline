@@ -734,6 +734,11 @@ def _feedback(
     )
 
 
+def _feedback_for_keys(*keys: str) -> tuple[FeedbackRevision]:
+    names = ", ".join(f"`{key}`" for key in keys)
+    return (_feedback(body=f"Also review {names}."),)
+
+
 def _snapshot(
     *,
     feedback: tuple[FeedbackRevision, ...] | None = None,
@@ -4330,6 +4335,8 @@ def test_oversized_feedback_publishes_bounded_batch_and_keeps_remainder_pending(
             stream.write("alpha=Старый альфа\n")
     config = _config(GuardianMode.APPLY_OWNED_TRANSLATIONS)
     config = replace(config, limits=replace(config.limits, max_value_edits_per_run=1))
+    feedback = _feedback_for_keys("alpha")
+    provider.snapshots = (_snapshot(feedback=feedback),)
     driver = TwoReplacementCodexDriver()
     if reply_fails:
         broker.reply_error = RuntimeError("reply transport failed")
@@ -4363,7 +4370,7 @@ def test_oversized_feedback_publishes_bounded_batch_and_keeps_remainder_pending(
             "Старый %0 был отклонён (%1). %2 %3",
             "Отправка в %0 отклонена (%1). %2 %3",
         ))
-        provider.snapshots = (_snapshot(pull=_pull(head_sha=COMMIT_SHA)),)
+        provider.snapshots = (_snapshot(pull=_pull(head_sha=COMMIT_SHA), feedback=feedback),)
         broker.reply_error = None
         sequence.clear()
         monkeypatch.setattr(__import__(__name__, fromlist=["COMMIT_SHA"]), "COMMIT_SHA", "d" * 40)
@@ -4430,6 +4437,8 @@ def test_prepare_does_not_repeat_a_nonretained_partial_batch(tmp_path: Path, run
             stream.write("alpha=Старый альфа\n")
     config = _config(GuardianMode.PREPARE)
     config = replace(config, limits=replace(config.limits, max_value_edits_per_run=1))
+    feedback = _feedback_for_keys("alpha")
+    provider.snapshots = (_snapshot(feedback=feedback),)
     driver = TwoReplacementCodexDriver()
     with GuardianState(tmp_path / "state.sqlite3") as state:
         controller = _controller(
@@ -6643,17 +6652,17 @@ def test_observe_backfill_uses_historical_diff_and_current_base_values_once(
     current_provider = FakeCurrentBaseProvider()
     driver = FakeCodexDriver()
     observed_values: list[tuple[str, str]] = []
-    observed_diffs: list[str] = []
+    review_base_values: list[str] = []
     cache_keys: list[tuple[str, str]] = []
 
     def evidence_spy(**kwargs):
-        observed_diffs.append(kwargs["diff_text"])
         bundle = build_evidence_bundle(**kwargs)
         payload = json.loads(
             (bundle.root / "localization.json").read_text(encoding="utf-8")
         )
         values = payload[0]["entries"]["greeting"]
         observed_values.append((values["source"], values["target"]))
+        review_base_values.append(values["before_review"])
         common = {
             "model": driver.model,
             "reasoning_effort": "high",
@@ -6707,15 +6716,9 @@ def test_observe_backfill_uses_historical_diff_and_current_base_values_once(
             "Старый %0 был отклонён (%1). %2 %3",
         )
     ]
-    assert observed_diffs == [
-        "diff --git a/l10n/messages_ru.properties "
-        "b/l10n/messages_ru.properties\n"
-        "@@ -1 +1 @@\n-old\n+new\n"
-    ]
+    assert review_base_values == ["Историческое значение %0 (%1). %2 %3"]
     assert [revision.fetch_target for revision in historical_checkout.revisions] == [
-        BASE_SHA,
-        "refs/pull/12/head",
-        BASE_SHA,
+        BASE_SHA, "refs/pull/12/head", BASE_SHA, BASE_SHA,
     ]
     assert all(
         revision.owner == "acme" and revision.repository == "widgets"
@@ -7172,7 +7175,7 @@ def test_historical_cursor_advances_poison_but_retries_auth_failed_item(
         second = controller.poll_once()
 
     assert first.authentication_circuit_open is True
-    assert first.failures == ("GitHubAPIError",)
+    assert first.failures == ("GitHubAPIError", "CodexAuthenticationError")
     # The poison item reached a defined skip outcome and advanced. The item
     # that opened the global auth circuit did not, so the next poll resumes it.
     assert [call["seen_pulls"] for call in historical_provider.calls] == [
@@ -8989,7 +8992,7 @@ def test_remediation_cap_publishes_a_bounded_partial_source_batch(
             pull=retained_pull,
             feedback=(_feedback(pull_number=13, source_id="45"),),
         ),
-        _snapshot(pull=omitted_pull),
+        _snapshot(pull=omitted_pull, feedback=_feedback_for_keys("alpha", "beta")),
     )
 
     class MultiReplacementDriver(FakeCodexDriver):
@@ -9132,7 +9135,7 @@ def test_noop_capped_remediation_completes_only_fully_selected_sources(
         ),
         feedback=(_feedback(pull_number=13, source_id="45"),),
     )
-    second = _snapshot(pull=_pull(state="closed"))
+    second = _snapshot(pull=_pull(state="closed"), feedback=_feedback_for_keys("alpha", "beta"))
 
     class SplitReplacementDriver(FakeCodexDriver):
         @staticmethod
@@ -9320,7 +9323,7 @@ def test_closed_remediation_subtracts_opened_edit_from_mixed_batch(
             driver=TwoReplacementCodexDriver(),
             broker=broker,
             historical_snapshot_provider=FakeHistoricalSnapshotProvider(
-                (_snapshot(pull=_pull(state="closed")),)
+                (_snapshot(pull=_pull(state="closed"), feedback=_feedback_for_keys("alpha")),)
             ),
             historical_checkout_factory=FakeHistoricalCheckoutFactory(
                 base,
@@ -10488,7 +10491,9 @@ def test_private_quality_publication_passes_separate_evidence_to_workspace(
     source_path = base / "l10n/messages_en.properties"
     source_path.write_text(source_path.read_text() + "alpha=Alpha message\n", encoding="utf-8")
     policy = replace(_policy(), quality_report_actor=TrustedActor("quality-reporter", 202, "User"))
-    if not mixed:
+    if mixed:
+        provider.snapshots = (_snapshot(feedback=_feedback_for_keys("alpha")),)
+    else:
         provider.snapshots = (replace(_snapshot(), feedback=()),)
 
     class QualityDriver(FakeCodexDriver):
@@ -10573,3 +10578,38 @@ def test_prevention_disposition_controls_whole_poll_health(tmp_path, runtime, de
         assert result.prevention_items_declined == int(decline)
         assert audit.details['prevention_items_declined'] == int(decline)
         assert bool(result.prevention_failures) is not decline
+
+
+@pytest.mark.parametrize("failure_type", [GitHubAPIError, GitHubAuthenticationError])
+def test_failed_history_scan_retains_cursor_and_classifies_retry(
+    tmp_path: Path, runtime, failure_type,
+) -> None:
+    """Discovery failure cannot lose work or turn a transient API error into auth."""
+    base, head, checkout, _provider, broker, _sequence = runtime
+    attempts = []
+
+    def history(_policy, _previous, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            raise failure_type("listing failed")
+        return ClosedPullScanResult(items=(), hydration_attempts=0, cycle_complete=True)
+
+    with GuardianState(tmp_path / "state.sqlite3") as state:
+        controller = _controller(
+            tmp_path=tmp_path, state=state,
+            config=_config(GuardianMode.OBSERVE, policies=(_historical_policy(),)),
+            checkout=checkout, provider=FakeSnapshotProvider(()),
+            driver=FakeCodexDriver(), broker=broker,
+            historical_snapshot_provider=history,
+            historical_checkout_factory=FakeHistoricalCheckoutFactory(base, head, tmp_path),
+            current_base_provider=FakeCurrentBaseProvider(),
+        )
+        first = controller.poll_once()
+        second = controller.poll_once()
+    assert first.historical_scan_retryable is (failure_type is GitHubAPIError)
+    assert first.authentication_circuit_open is (failure_type is GitHubAuthenticationError)
+    assert first.historical_repositories_polled == 0
+    assert second.historical_repositories_polled == 1
+    assert second.failures == ()
+    assert attempts[0] == attempts[1]
+    assert attempts[1]["seen_pulls"] == ()

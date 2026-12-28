@@ -7,9 +7,10 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Pattern, Tuple
 
-import yaml
 from dotenv import load_dotenv
 
+from localize.config_file import config_file_missing, read_config_payload
+from localize.glossary import GlossaryLoadError, read_glossary_payload
 from localize.ignore_keys import compile_ignore_key_patterns
 from localize.logging_config import setup_logger
 from localize.formats.placeholders import DEFAULT_PLACEHOLDER_PROFILE, validate_placeholder_profile
@@ -33,15 +34,14 @@ from localize.providers.models import (
     normalize_reasoning_effort,
     normalize_model_provider_name,
     requires_openai_credentials,
+    validate_gpt6_reasoning_effort,
 )
 from localize.source_identical_acceptance import normalize_acceptances
+from localize.run_safeguards import RunSafeguards, load_safeguards
 from localize.semantic_quality import normalize_retained_source_word_allowlist
 
 
 TRANSLATION_GLOSSARY_ENFORCEMENT_VALUES = frozenset({"exact", "prompt-only"})
-_GPT6_ASTRA_REASONING_EFFORTS = frozenset(
-    {"low", "medium", "high", "xhigh", "max"}
-)
 
 
 def _validate_model_reasoning_effort(
@@ -52,20 +52,15 @@ def _validate_model_reasoning_effort(
 ) -> None:
     """Reject explicit effort settings unsupported by a known OpenAI model."""
 
-    provider, separator, bare_model = model.partition(":")
-    if separator and provider.strip().lower() != "openai":
-        return
-    normalized_model = (bare_model if separator else provider).strip().lower()
-    if (
-        normalized_model.startswith("gpt-6-astra")
-        and reasoning_effort
-        and reasoning_effort not in _GPT6_ASTRA_REASONING_EFFORTS
-    ):
-        supported = ", ".join(sorted(_GPT6_ASTRA_REASONING_EFFORTS))
-        raise ValueError(
-            f"{field} '{reasoning_effort}' is not supported by {model}; "
-            f"supported efforts are: {supported}."
-        )
+    validate_gpt6_reasoning_effort(model, reasoning_effort, field=field)
+
+
+def _parse_model_max_completion_tokens(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError("model_max_completion_tokens must be a positive integer.")
+    return value
 
 
 @dataclass
@@ -142,6 +137,8 @@ class AppConfig:
         LocalizationProfile(JAVA_PROPERTIES_FORMAT, SUFFIX_LAYOUT),
     ))
     review_reasoning_effort: Optional[str] = None
+    model_reasoning_effort: Optional[str] = None
+    model_max_completion_tokens: Optional[int] = None
 
     # Optional third AI pass, run by the semantic-review sidecar after the
     # translation files have been staged.
@@ -155,6 +152,8 @@ class AppConfig:
     # "exact" deterministically requires the configured target text;
     # "prompt-only" treats values as terminology lemmas that models may inflect.
     translation_glossary_enforcement: str = "exact"
+    run_safeguards: Optional[RunSafeguards] = None
+    semantic_review_reasoning_effort: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -182,7 +181,8 @@ def validate_config(
 ) -> List[ConfigIssue]:
     """Validate a raw config dict and return actionable issues.
 
-    Pure and side-effect free (``path_exists`` is injectable for testing). Callers
+    Side-effect free. ``path_exists`` is injectable for testing the required
+    paths; the glossary check reads the real glossary file when it exists. Callers
     decide how to surface the result; ``load_app_config`` logs it. The loader stays
     forgiving — validation reports problems, it does not raise.
 
@@ -263,6 +263,8 @@ def validate_config(
             + ".",
         ))
 
+    issues.extend(_glossary_file_issues(config, config_base_dir))
+
     translation_source = str(config.get("translation_source") or "transifex").strip().lower()
     if translation_source not in {"git", "transifex"}:
         issues.append(ConfigIssue(
@@ -292,6 +294,23 @@ def validate_config(
 
     dry_run = dry_run_override if dry_run_override is not None else _as_bool(config.get("dry_run", False), False)
     model_name = str(config.get("model_name") or DEFAULT_TRANSLATION_MODEL)
+    try:
+        _parse_model_max_completion_tokens(config.get("model_max_completion_tokens"))
+    except ValueError as exc:
+        issues.append(ConfigIssue("error", str(exc)))
+    model_reasoning_effort = str(config.get("model_reasoning_effort") or "").strip()
+    if model_reasoning_effort and model_reasoning_effort not in REASONING_EFFORT_VALUES:
+        issues.append(ConfigIssue(
+            "error", "model_reasoning_effort must be one of: "
+            + ", ".join(sorted(REASONING_EFFORT_VALUES)) + ".",
+        ))
+    else:
+        try:
+            _validate_model_reasoning_effort(
+                model_name, model_reasoning_effort or None, field="model_reasoning_effort",
+            )
+        except ValueError as exc:
+            issues.append(ConfigIssue("error", str(exc)))
     review_model_name = str(config.get("review_model_name") or model_name)
     review_reasoning_effort = str(config.get("review_reasoning_effort") or "").strip()
     if review_reasoning_effort and review_reasoning_effort not in REASONING_EFFORT_VALUES:
@@ -354,6 +373,37 @@ def validate_config(
     return issues
 
 
+def _glossary_file_issues(
+    config: Mapping[str, Any],
+    config_base_dir: Optional[str],
+) -> List[ConfigIssue]:
+    """Report a glossary file that the run could not use.
+
+    The path is resolved like ``load_app_config`` resolves it: relative to the
+    config file, with ``glossary.json`` next to the config as the default. The
+    glossary is optional, so a missing default file is not a problem.
+    """
+    configured_path = config.get("glossary_file_path")
+    if not configured_path and not config_base_dir:
+        return []
+    glossary_path = os.path.expanduser(str(configured_path or "glossary.json"))
+    if not os.path.isabs(glossary_path) and config_base_dir:
+        glossary_path = os.path.join(config_base_dir, glossary_path)
+    if not os.path.exists(glossary_path):
+        if not configured_path:
+            return []
+        return [ConfigIssue(
+            "warning",
+            f"'glossary_file_path' points to '{glossary_path}', which does not exist. "
+            "The run will translate without a glossary."
+        )]
+    try:
+        read_glossary_payload(glossary_path)
+    except GlossaryLoadError as exc:
+        return [ConfigIssue("error", f"{exc} The run stops when it cannot read the glossary.")]
+    return []
+
+
 def _log_config_issues(issues: List[ConfigIssue], logger: logging.Logger) -> None:
     """Log validation issues with actionable wording."""
     for issue in issues:
@@ -405,43 +455,27 @@ def _load_dotenv_files(project_root: str) -> None:
 
 
 def _load_yaml_config(project_root: str) -> Dict[str, Any]:
-    """Load YAML configuration file with enhanced error handling and path resolution."""
+    """Load the YAML configuration file.
+
+    A missing or empty file means default settings, so local development runs
+    without a config file. A file that exists but cannot be used raises
+    ``ConfigLoadError``.
+    """
     config_file = _resolve_config_file_path(project_root)
 
-    config = {}
-    try:
-        # Check if file exists and is readable
-        if not os.path.exists(config_file):
-            print(f"Warning: Configuration file '{config_file}' not found. Using default configuration.",
-                  file=sys.stderr)
-            print(f"Tip: Create a config.yaml file in '{project_root}' or set TRANSLATOR_CONFIG_FILE environment variable.",
-                  file=sys.stderr)
-            return config
+    if config_file_missing(config_file):
+        print(f"Warning: Configuration file '{config_file}' not found. Using default configuration.",
+              file=sys.stderr)
+        print(f"Tip: Create a config.yaml file in '{project_root}' or set TRANSLATOR_CONFIG_FILE environment variable.",
+              file=sys.stderr)
+        return {}
 
-        if not os.access(config_file, os.R_OK):
-            print(f"Error: Configuration file '{config_file}' exists but is not readable. Check file permissions.",
-                  file=sys.stderr)
-            return config
-
-        with open(config_file, 'r', encoding='utf-8') as config_file_stream:
-            loaded_config = yaml.safe_load(config_file_stream)
-            if loaded_config is None:
-                print(f"Warning: Configuration file '{config_file}' is empty. Using default configuration.",
-                      file=sys.stderr)
-            elif isinstance(loaded_config, dict):
-                config = loaded_config
-                print(f"Successfully loaded configuration from: {config_file}", file=sys.stderr)
-            else:
-                print(f"Error: Configuration file '{config_file}' must contain a YAML dictionary. Using defaults.",
-                      file=sys.stderr)
-
-    except yaml.YAMLError as e:
-        print(f"Error: Invalid YAML in configuration file '{config_file}': {e}", file=sys.stderr)
-        print("Please check your YAML syntax. Using default configuration.", file=sys.stderr)
-    except OSError as e:
-        print(f"Error: Could not read configuration file '{config_file}': {e}", file=sys.stderr)
-        print("Using default configuration.", file=sys.stderr)
-
+    config = read_config_payload(config_file)
+    if not config:
+        print(f"Warning: Configuration file '{config_file}' is empty. Using default configuration.",
+              file=sys.stderr)
+    else:
+        print(f"Successfully loaded configuration from: {config_file}", file=sys.stderr)
     return config
 
 
@@ -688,6 +722,7 @@ def _create_model_provider(
     api_base_url: Optional[str] = None,
     aisuite_provider_configs: Optional[Dict[str, Any]] = None,
     model_names: Tuple[str, ...] = (),
+    safeguards: Optional[RunSafeguards] = None,
 ) -> Optional[ChatModelProvider]:
     """Create the configured chat model provider unless running in dry-run mode.
 
@@ -710,6 +745,7 @@ def _create_model_provider(
             logger=logger,
             aisuite_provider_configs=aisuite_provider_configs,
             model_names=model_names,
+            **({"safeguards": safeguards} if safeguards else {}),
         )
     except ModelProviderConfigurationError as exc:
         logger.critical("CRITICAL: %s", exc)
@@ -763,11 +799,14 @@ def load_app_config() -> AppConfig:
         os.environ['TRANSLATION_FILTER_GLOB'] = config_filter_glob
     review_model_env = _non_empty_env('REVIEW_MODEL_NAME')
     review_reasoning_effort_env = _non_empty_env('REVIEW_REASONING_EFFORT')
+    model_reasoning_effort_env = _non_empty_env('MODEL_REASONING_EFFORT')
     validation_config = dict(config)
     if review_model_env:
         validation_config['review_model_name'] = review_model_env
     if review_reasoning_effort_env:
         validation_config['review_reasoning_effort'] = review_reasoning_effort_env
+    if model_reasoning_effort_env:
+        validation_config['model_reasoning_effort'] = model_reasoning_effort_env
 
     # Validate the configuration and surface actionable problems (non-fatal).
     _log_config_issues(
@@ -798,6 +837,12 @@ def load_app_config() -> AppConfig:
         default=False,
     )
     model_name = str(config.get('model_name') or DEFAULT_TRANSLATION_MODEL)
+    raw_model_reasoning_effort = str(
+        model_reasoning_effort_env
+        if model_reasoning_effort_env is not None
+        else config.get('model_reasoning_effort') or ''
+    ).strip()
+    model_reasoning_effort = normalize_reasoning_effort(raw_model_reasoning_effort)
     review_model_name = review_model_env or str(config.get('review_model_name') or model_name)
     review_reasoning_effort = normalize_reasoning_effort(
         review_reasoning_effort_env
@@ -805,9 +850,18 @@ def load_app_config() -> AppConfig:
         else config.get('review_reasoning_effort')
     )
     try:
+        model_max_completion_tokens = _parse_model_max_completion_tokens(
+            config.get('model_max_completion_tokens'),
+        )
+        if raw_model_reasoning_effort and not model_reasoning_effort:
+            raise ValueError("model_reasoning_effort must be one of: "
+                             + ", ".join(sorted(REASONING_EFFORT_VALUES)) + ".")
+        _validate_model_reasoning_effort(
+            model_name, raw_model_reasoning_effort or None, field="model_reasoning_effort",
+        )
         _validate_model_reasoning_effort(
             review_model_name,
-            review_reasoning_effort,
+            str(validation_config.get('review_reasoning_effort') or '').strip() or None,
             field="review_reasoning_effort",
         )
         semantic_review_enabled, semantic_review_model_name = (
@@ -956,6 +1010,7 @@ def load_app_config() -> AppConfig:
     configured_model_names = [model_name, review_model_name]
     if semantic_review_enabled and semantic_review_model_name:
         configured_model_names.append(semantic_review_model_name)
+    safeguards = load_safeguards(config, config_file_path)
     model_provider = _create_model_provider(
         dry_run,
         logger,
@@ -963,6 +1018,7 @@ def load_app_config() -> AppConfig:
         api_base_url,
         aisuite_provider_configs,
         tuple(configured_model_names),
+        **({"safeguards": safeguards} if safeguards else {}),
     )
     openai_client = getattr(model_provider, "client", None) if model_provider else None
 
@@ -1011,8 +1067,14 @@ def load_app_config() -> AppConfig:
         localization_layout=localization_layout,
         localization_profiles=localization_profiles,
         review_reasoning_effort=review_reasoning_effort,
+        model_reasoning_effort=model_reasoning_effort,
+        model_max_completion_tokens=model_max_completion_tokens,
         semantic_review_enabled=semantic_review_enabled,
         semantic_review_model_name=semantic_review_model_name,
         placeholder_profile=placeholder_profile,
         translation_glossary_enforcement=translation_glossary_enforcement,
+        run_safeguards=safeguards,
+        semantic_review_reasoning_effort=normalize_reasoning_effort(
+            (config.get("semantic_review") or {}).get("reasoning_effort")
+        ),
     )

@@ -7,13 +7,120 @@ stable `1.0.0`, minor releases may still refine public APIs with migration notes
 
 ## Unreleased
 
+### Added
+
+- Build production images with `scripts/deploy-build.sh`, which refuses
+  commits that a fresh fetch does not show on upstream `main` and refuses local
+  edits. It builds from a clean `git archive` export of the commit, and the
+  image records that commit. The entrypoint refuses to run an image without the
+  record. **Operators:** images built with a plain `docker compose build` no
+  longer start; local development sets `LOCALIZE_ALLOW_UNVERIFIED_IMAGE=true`
+  in its local `docker/.env`. Images and commits from before this change do not
+  enforce the check.
+- Bound provider requests with an opt-in persistent rolling 24-hour budget,
+  validate a small isolated sample before the full queue, and reuse exact
+  validated outputs after restarts. The Bisq 2 and Bisq Mobile profiles enable
+  it; see [run safeguards](docs/run-safeguards.md).
+- Record heartbeat HTTP receipts; Healthchecks pings count as accepted only
+  with its exact `OK` response.
+- Add `model_reasoning_effort` and `model_max_completion_tokens` for draft
+  models, with GPT-6 pricing; clipped drafts are rejected.
+- Retain validated per-key candidates when another key withholds a file, and
+  add an optional `run_safeguards.max_requests_total` ceiling for one-time
+  campaigns.
+- Add an optional, standard-library-only Healthchecks monitor for Guardian
+  polls. It pings success only after a new successful poll record, reports
+  failed polls to `/fail`, and never renews the heartbeat for skipped wakes. See
+  [Monitor failed and missing polls](docs/guardian.md#monitor-failed-and-missing-polls).
+
+### Fixed
+
+- Stop the run when the config file exists but cannot be used: invalid
+  YAML, content that is not a mapping of settings (for example a list or an
+  explicit `null`), text that is not UTF-8, or a file that cannot be read,
+  including one in a directory the run cannot enter. Earlier the run printed an
+  error and continued with default settings. Those point at a placeholder
+  repository, so the run failed later with an unrelated error about a missing
+  input folder. This also applies to dry runs. `localize run` now names the
+  file and the problem in one line, and `localize check`, `validate`, `doctor`
+  and `smoke` reject the same files. A missing or empty config file still
+  means default settings. **Operators:** a broken config file now stops the
+  run before any model request; fix the file that the error names.
+- Stop `update-translations.sh` with the real problem when its config file is
+  broken: invalid YAML, content that is not a mapping of settings, text that
+  is not UTF-8, or a file that cannot be read. Earlier the script read every
+  setting as empty and stopped with a misleading `TARGET_PROJECT_ROOT is not
+  set` error. The script now checks the file with the reader that `localize
+  run` uses, so both reject the same files. An empty config file, or one
+  without `target_project_root`, still reports the missing setting.
+- Stop the run when the glossary file exists but is not a readable JSON
+  object. Earlier the run continued with an empty glossary and produced
+  translations without the required terms. This also applies to dry runs.
+  `localize check`, `validate`, `doctor` and `smoke` now report such a file as
+  an error, so the smoke-only mode of `update-translations.sh` fails on it
+  too. They warn when a configured `glossary_file_path` does not exist. A
+  missing glossary file is still allowed. **Operators:** an empty file, or a
+  file with a UTF-8 byte order mark, was silently ignored before and is now an
+  error; a glossary without terms must contain `{}`.
+- `scripts/docker-cleanup.sh` writes `logs/docker-cleanup.log` inside the
+  project when it runs from the copy that `setup-cron-cleanup.sh` installs in
+  the project root. That copy logged to the parent directory of the project.
+  Earlier cleanup logs are in `logs/` in the parent directory of the project.
+- `scripts/setup-cron-cleanup.sh` no longer copies `docker-cleanup.sh` into the
+  project root. The weekly job now runs `scripts/docker-cleanup.sh` inside the
+  checkout, so a deployment also updates the cleanup. The copy was an untracked
+  file, and `scripts/deploy-build.sh` refuses to build while one is present.
+  The setup now stops when the project path is not a checkout, writes an
+  absolute path into the job, and warns about a copy from an older setup.
+  **Operators:** rerun `scripts/setup-cron-cleanup.sh`, then delete
+  `docker-cleanup.sh` from the project root.
+- `scripts/docker-cleanup.sh` no longer stops when `df` lacks the GNU
+  options; its fallback now runs.
+- `scripts/docker-cleanup.sh` now prunes only this pipeline's own Docker
+  objects. Its container and dangling-image prunes were host-wide, so on a host
+  shared with another project they would delete that project's exited one-shot
+  containers, such as init services that other services wait on. Both prunes
+  now match the label `network.bisq.localize-pipeline.cleanup=true`, which
+  `docker/docker-compose.yml` sets on the translator container and
+  `docker/Dockerfile` bakes into the image. The build cache prune still cannot
+  be filtered by label, so it stays host-wide; it removes only unused,
+  regenerable cache older than 7 days. **Operators:** stopped containers and
+  dangling images from before the label have none and are skipped; remove them
+  once by hand (see
+  [disk space management](docs/maintenance/disk-space-management.md)). Images
+  built after this change carry the label.
+- Retry recognized transient Transifex import failures up to three times
+  within `TX_PULL_TIMEOUT`. Permanent and unknown errors still stop the run.
+- Clear queue contents instead of deleting queue roots, so non-root
+  containers can clean up. Cleanup errors now fail the run instead of
+  leaving stale files for the next cycle.
+- Never truncate semantic-review suggestions before auto-application;
+  oversized suggestions stay as findings for manual resolution.
+- Resolve relative input folders against the target checkout in the quality
+  gate and semantic review, and stop when a changed entry's source is missing.
+- Guardian now recognizes the Codex CLI usage-limit message written with a
+  typographic apostrophe (`You’ve hit your usage limit`). Before, it retried
+  immediately and reported `CodexTransientError`. Now it opens the
+  model-capacity circuit, as documented. **Operators:** a poll that hits the
+  limit now stops scheduled polls for the rest of that local day.
+
 ### Changed
 
+- The Docker image now runs Python 3.12 from the Ubuntu 24.04 archive in a
+  virtual environment at `/opt/venv`, instead of Python 3.11 from the
+  deadsnakes PPA. Image builds no longer depend on Launchpad. Use `python3`,
+  not `python3.11`, for commands run inside the container.
 - Move orchestration, format handling, and model-provider implementations into
   `localize.core`, `localize.formats`, and `localize.providers`. Their documented
   public exports are unchanged. Direct imports of former root implementation
   modules must use the new paths; see the
   [import migration guide](docs/repository-structure.md#migrating-implementation-imports).
+- Guardian code no longer counts toward the run-safeguard code fingerprint.
+  Guardian-only deploys now keep accepted checkpoints, so in-flight files are
+  not translated again. Changes to any other module under `localize/` still
+  invalidate them. **Operators:** the deploy that ships this change
+  invalidates checkpoints one last time, because the fingerprint input
+  changes.
 
 ## [0.1.21] - 2026-09-15
 

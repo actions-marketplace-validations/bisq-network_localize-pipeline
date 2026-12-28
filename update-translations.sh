@@ -119,6 +119,33 @@ resolve_config_file() {
     export TRANSLATOR_CONFIG_FILE="$CONFIG_FILE"
 }
 
+# Read the config with the reader that `localize run` uses, so the script and
+# the run reject the same files. yq reads a broken file as empty, so without
+# this check the script stops with a misleading "TARGET_PROJECT_ROOT is not
+# set" error. An empty file passes; the missing-key checks report it.
+ensure_config_file_is_usable() {
+    local app_root="${APP_ROOT:-/app}"
+    if [ ! -d "$app_root" ]; then
+        app_root="$SCRIPT_DIR"
+    fi
+    local problem
+    if ! problem=$(cd "$app_root" && python3 - "$CONFIG_FILE" 2>&1 <<'PY'
+import sys
+
+from localize.config_file import ConfigLoadError, read_config_payload
+
+try:
+    read_config_payload(sys.argv[1])
+except ConfigLoadError as exc:
+    print(exc)
+    sys.exit(1)
+PY
+    ); then
+        log "$problem" "ERROR"
+        return 1
+    fi
+}
+
 run_smoke_only_if_requested() {
     if [[ "${LOCALIZE_SMOKE_ONLY:-false}" != "true" ]]; then
         return 0
@@ -375,22 +402,51 @@ send_heartbeat_if_configured() {
     local event="${1:-heartbeat}"
     if [ -n "${HEALTHCHECK_URL:-}" ]; then
         log "Sending heartbeat to health check URL for event '$event'..."
-        # Use curl with options to fail silently and handle connection timeouts
-        curl -fsS --retry 3 --max-time 10 "$HEALTHCHECK_URL" > /dev/null || log "Warning: Health check ping failed."
+        local response http_status response_body curl_status=0
+        # Capture the receipt from the existing request. Curl diagnostics may
+        # contain the private ping URL, so report only status codes ourselves.
+        response=$(curl -fsS --retry 3 --max-time 10 --write-out $'\n%{http_code}' "$HEALTHCHECK_URL" 2>/dev/null) || curl_status=$?
+        http_status="${response##*$'\n'}"
+        response_body="${response%$'\n'*}"
+        if [[ ! "$http_status" =~ ^[0-9]{3}$ ]]; then
+            http_status="unknown"
+        fi
+        if [ "$curl_status" -ne 0 ] || [[ ! "$http_status" =~ ^2[0-9]{2}$ ]]; then
+            log "Warning: Health check ping failed for event '$event' (HTTP $http_status, curl exit $curl_status)."
+            return 0
+        fi
+        case "$HEALTHCHECK_URL" in
+            http://hc-ping.com/*|https://hc-ping.com/*|http://hc-ping.com:80/*|https://hc-ping.com:443/*)
+                # Healthchecks can return HTTP 200 for ignored pings too.
+                # Only its exact OK body confirms provider receipt acceptance.
+                if [ "$http_status" = "200" ] && [ "$response_body" = "OK" ]; then
+                    log "Health check provider accepted receipt for event '$event' (HTTP $http_status)."
+                else
+                    log "Warning: Health check ping failed to confirm provider receipt for event '$event' (HTTP $http_status)."
+                fi
+                ;;
+            *)
+                log "Health check HTTP receipt for event '$event' (HTTP $http_status); provider acceptance not verified."
+                ;;
+        esac
     else
         log "No HEALTHCHECK_URL configured, skipping heartbeat ping." "DEBUG"
     fi
 }
 
 # Helper function to check for blocking PRs and exit if found.
-# It also pings a health check URL on a successful skip.
+# Only a verified quality-successful pending PR is a healthy skip.
 # Arguments:
 #   $1: The reason for skipping (e.g., "Found manually-blocking PR #123").
+#   $2: Whether every pending translation PR has verified successful quality.
 check_and_exit_if_blocked() {
     log "BLOCKING CONDITION DETECTED: $1" "ERROR"
     log "Aborting translation run. Please resolve the blocking issue." "ERROR"
     record_pipeline_event "pending_pr_guard" "reason=$1"
-    # Send heartbeat ping before exiting to indicate successful (expected) skip
+    if [ "${2:-false}" != "true" ]; then
+        log "Pending output quality is blocked or unverified; withholding the success heartbeat." "ERROR"
+        exit 1
+    fi
     send_heartbeat_if_configured "pending_pr_guard"
     exit 0 # Exit cleanly to prevent cron from flagging it as a failure
 }
@@ -481,13 +537,49 @@ fi
 if command_exists gh && [ -n "${GITHUB_TOKEN:-}" ]; then
   log "Checking for existing open translation PRs on repo '$UPSTREAM_REPO_NAME'..."
   # Note: The 'gh pr list' command requires GITHUB_TOKEN to be in the environment.
-  if ! existing_pr_branches=$(gh pr list --state open --author "@me" --repo "$UPSTREAM_REPO_NAME" --json headRefName -q '.[].headRefName'); then
+  if ! existing_prs=$(gh pr list --state open --author "@me" --repo "$UPSTREAM_REPO_NAME" --limit 100 --json number,headRefName,headRefOid,headRepository); then
       log "Failed to query existing translation PRs on repo '$UPSTREAM_REPO_NAME'." "ERROR"
       exit 1
   fi
-  EXISTING_PR_BRANCH=$(printf '%s\n' "$existing_pr_branches" | grep "^${TRANSLATION_BRANCH_PREFIX}" | head -n 1 || true)
-  if [ -n "$EXISTING_PR_BRANCH" ]; then
-      check_and_exit_if_blocked "Found existing open translation PR from branch: $EXISTING_PR_BRANCH"
+  if ! translation_prs=$(printf '%s' "$existing_prs" | jq -ce --arg prefix "$TRANSLATION_BRANCH_PREFIX" '
+      if type != "array" then error("Expected PR array")
+      elif length >= 100 then error("Pending PR scan reached its bound") else
+        [.[] | select(.headRefName | startswith($prefix))]
+      end'); then
+      log "Invalid pending translation PR response; withholding the success heartbeat." "ERROR"
+      exit 1
+  fi
+  if [ "$(printf '%s' "$translation_prs" | jq length)" -gt 0 ]; then
+      pending_quality_ok=true
+      # The gate is published on the configured fork, not necessarily exposed
+      # by the upstream PR rollup. Inspect its exact current head instead.
+      if ! pending_heads=$(printf '%s' "$translation_prs" | jq -er '.[] | [.number, .headRefOid, .headRepository.nameWithOwner] | @tsv'); then
+          pending_quality_ok=false
+      fi
+      while IFS=$'\t' read -r pending_number pending_head pending_repo; do
+          if [[ ! "$pending_number" =~ ^[1-9][0-9]*$ ]] ||
+             [[ ! "$pending_head" =~ ^[0-9a-f]{40}$ ]] ||
+             [ -z "${FORK_REPO_NAME:-}" ] || [ "$pending_repo" != "$FORK_REPO_NAME" ]; then
+              pending_quality_ok=false
+              break
+          fi
+          if ! pending_quality_state=$(gh api "repos/$pending_repo/commits/$pending_head/status" \
+              --jq '[(.statuses[] | select(.context == "translation-quality-gate"))][0].state // ""') ||
+             [ "$pending_quality_state" != "success" ]; then
+              pending_quality_ok=false
+              break
+          fi
+      done <<< "$pending_heads"
+      if [ "$pending_quality_ok" = true ]; then
+          # A force-push/new batch during status reads invalidates the snapshot.
+          if ! current_prs=$(gh pr list --state open --author "@me" --repo "$UPSTREAM_REPO_NAME" --limit 100 --json number,headRefName,headRefOid,headRepository) ||
+             ! printf '%s' "$current_prs" | jq -e --arg prefix "$TRANSLATION_BRANCH_PREFIX" --argjson previous "$translation_prs" '
+                 type == "array" and length < 100 and
+                 ([.[] | select(.headRefName | startswith($prefix))] | sort_by(.number)) == ($previous | sort_by(.number))' >/dev/null; then
+              pending_quality_ok=false
+          fi
+      fi
+      check_and_exit_if_blocked "Found existing open translation PRs" "$pending_quality_ok"
   fi
   log "No pending translation PRs found. Proceeding with translation check."
 else
@@ -501,6 +593,7 @@ log "Starting Git and Transifex validation..."
 # Use the environment variable if it's set, otherwise default to config.yaml in the CWD.
 resolve_config_file
 log "Using configuration file: $CONFIG_FILE"
+ensure_config_file_is_usable || exit 1
 
 # Helper function to parse values from config.yaml robustly using yq
 get_config_value() {
@@ -519,6 +612,70 @@ get_config_value() {
         true|false) echo "$val";;
         *) echo "$val";;
     esac
+}
+
+# Only retry recognized transient acquisition failures. A permanent API error
+# wins when concurrent tx workers report both permanent and transient failures.
+transifex_failure_is_retryable() {
+    local attempt_log="$1" code
+    if grep -Eiq 'unauthorized|forbidden|invalid (token|configuration|config)|token not found|permission denied|certificate signed by unknown authority' "$attempt_log"; then
+        return 1
+    fi
+    while read -r code; do
+        case "$code" in
+            429|500|502|503|504) ;;
+            *) return 1 ;;
+        esac
+    done < <(grep -Eo 'Response error code [0-9]{3}' "$attempt_log" | awk '{print $4}')
+    grep -Eiq 'Response error code (429|500|502|503|504)([^0-9]|$)|connection reset by peer|TLS handshake timeout|dial tcp.*(i/o timeout|temporary failure)|context deadline exceeded|unexpected EOF' "$attempt_log"
+}
+
+# Keep retries within the existing TX_PULL_TIMEOUT budget, including backoff.
+# Retain every attempt's output; never continue with an incomplete import.
+run_transifex_pull() {
+    local deadline=$((SECONDS + TX_PULL_TIMEOUT_SECONDS))
+    local attempt remaining delay attempt_log status
+    local -a statuses
+    for attempt in 1 2 3; do
+        remaining=$((deadline - SECONDS))
+        if (( remaining <= 0 )); then
+            return 124
+        fi
+        attempt_log=$(mktemp "$LOG_DIR/transifex-pull.XXXXXX") || return 1
+        log "Transifex pull attempt $attempt/3 (remaining budget: ${remaining}s; log: $attempt_log)."
+        # Conditional execution preserves PIPESTATUS without toggling errexit.
+        # A stuck process gets at most ten seconds to exit after its deadline.
+        if timeout --kill-after=10s "$remaining" "${TX_PULL_CMD[@]}" 2>&1 |
+            tee "$attempt_log" |
+            grep -v -E 'Pulling file|Creating download job|File was not found locally'; then
+            statuses=("${PIPESTATUS[@]}")
+        else
+            statuses=("${PIPESTATUS[@]}")
+        fi
+        status=${statuses[0]}
+        log "Transifex pull attempt $attempt/3 finished (exit $status)."
+        if (( statuses[1] != 0 || statuses[2] > 1 )); then
+            log "Cannot capture Transifex attempt output; stopping import." "ERROR"
+            return 1
+        fi
+        if (( status == 0 )); then
+            return 0
+        fi
+        if (( status == 124 || status >= 128 || attempt == 3 )); then
+            return "$status"
+        fi
+        if ! transifex_failure_is_retryable "$attempt_log"; then
+            return "$status"
+        fi
+        delay=$((30 * attempt + RANDOM % 11))
+        remaining=$((deadline - SECONDS))
+        if (( remaining <= delay )); then
+            log "Transifex retry would exceed the total timeout; stopping import." "ERROR"
+            return 124
+        fi
+        log "Transient Transifex failure; retrying in ${delay}s." "WARNING"
+        sleep "$delay" || return 1
+    done
 }
 
 prepare_translation_source() {
@@ -573,11 +730,11 @@ prepare_translation_source() {
             # Get the process ID of the background loop
             KEEPALIVE_PID=$!
 
-            # Execute and filter output, but preserve original tx exit code.
-            set +e
-            { timeout "$TX_PULL_TIMEOUT_SECONDS" "${TX_PULL_CMD[@]}" 2>&1 | grep -v -E 'Pulling file|Creating download job|File was not found locally'; }
-            TX_STATUS=${PIPESTATUS[0]}
-            set -e
+            if run_transifex_pull; then
+                TX_STATUS=0
+            else
+                TX_STATUS=$?
+            fi
 
             # Stop the keepalive process now that tx pull is done.
             # Make the kill non-fatal in case the process has already exited.
@@ -1085,6 +1242,10 @@ PY
         return 1
     fi
     log "Published translation-quality-gate status on $status_repo: $quality_state"
+    if [ "$quality_state" != "success" ] || jq -e '.blocking == true' "$QUALITY_REPORT_JSON" >/dev/null; then
+        QUALITY_BLOCKED_BATCHES=$((${QUALITY_BLOCKED_BATCHES:-0} + 1))
+        record_pipeline_event "quality_blocked" "url=$PR_URL" "branch=$branch"
+    fi
     # Strict machine evidence is separate from reviewer authority. Guardian
     # consumes it only when the operator explicitly pins this producer actor.
     local quality_pr_number="${PR_URL##*/}"
@@ -1099,6 +1260,7 @@ PY
 
 publish_translation_changes() {
 local app_root="${APP_ROOT:-/app}"
+QUALITY_BLOCKED_BATCHES=0
 TRANSLATION_CHANGES_CREATED=false
 target_root_prefix="${TARGET_PROJECT_ROOT%/}"
 REL_INPUT_FOLDER="${ABSOLUTE_INPUT_FOLDER#"$target_root_prefix"/}"
@@ -1235,6 +1397,10 @@ fi
 }
 
 publish_translation_changes
+if [ "${QUALITY_BLOCKED_BATCHES:-0}" -gt 0 ]; then
+    log "$QUALITY_BLOCKED_BATCHES published translation PR batch(es) remain quality-blocked; retaining the source baseline and withholding the success heartbeat." "ERROR"
+    exit 1
+fi
 if [ "${SKIPPED_TRANSLATION_COUNT:-0}" -gt 0 ]; then
     log "Skipped translation inputs remain unresolved; retaining the source baseline and withholding the success heartbeat." "ERROR"
     exit 1

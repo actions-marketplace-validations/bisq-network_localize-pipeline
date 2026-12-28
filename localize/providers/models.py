@@ -142,8 +142,10 @@ def normalize_reasoning_effort(value: Any) -> Optional[str]:
 def _openai_supported_reasoning_efforts(model: str) -> frozenset[str]:
     """Return documented effort values for an OpenAI model family."""
     bare_model = model.split(":", 1)[-1].strip().lower()
-    if bare_model.startswith("gpt-6-astra"):
+    if bare_model.startswith(("gpt-6-astra", "gpt-6.1-sol")):
         return _GPT6_ASTRA_REASONING_EFFORTS
+    if bare_model.startswith(("gpt-6-luna", "gpt-6-sol")):
+        return _GPT56_REASONING_EFFORTS
     if bare_model.startswith("gpt-5.6"):
         return _GPT56_REASONING_EFFORTS
     if bare_model.startswith(("gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro")):
@@ -160,6 +162,25 @@ def _openai_supported_reasoning_efforts(model: str) -> frozenset[str]:
     ):
         return _GPT5_REASONING_EFFORTS
     return frozenset()
+
+
+def validate_gpt6_reasoning_effort(
+    model: str, reasoning_effort: Optional[str], *, field: str = "reasoning_effort",
+) -> None:
+    """Reject explicit unsupported GPT-6 efforts instead of using a default."""
+    provider, separator, bare_model = model.partition(":")
+    if separator and provider.strip().lower() != "openai":
+        return
+    normalized_model = (bare_model if separator else provider).strip().lower()
+    if not normalized_model.startswith("gpt-6") or not reasoning_effort:
+        return
+    supported_efforts = _openai_supported_reasoning_efforts(normalized_model)
+    if supported_efforts and reasoning_effort not in supported_efforts:
+        supported = ", ".join(sorted(supported_efforts))
+        raise ValueError(
+            f"{field} '{reasoning_effort}' is not supported by {model}; "
+            f"supported efforts are: {supported}."
+        )
 
 
 def normalize_model_provider_name(provider_name: str) -> str:
@@ -260,6 +281,11 @@ def _sanitize_aisuite_request_kwargs(
     if capabilities.supports_response_format:
         sanitized = dict(kwargs)
         reasoning_effort = sanitized.get("reasoning_effort")
+        if supports_openai_reasoning_effort:
+            try:
+                validate_gpt6_reasoning_effort(model, reasoning_effort)
+            except ValueError as exc:
+                raise ModelProviderConfigurationError(str(exc)) from exc
         if reasoning_effort is not None and (
             not capabilities.supports_reasoning_effort
             or reasoning_effort not in capabilities.supported_reasoning_efforts
@@ -294,6 +320,11 @@ def _aisuite_capabilities_for_model(
     )
 
 
+# Upper bound for remembered token counts per provider instance. Entries are
+# short prompt fragments, so the cache stays in the low megabytes.
+_TOKEN_COUNT_CACHE_MAX_ENTRIES = 50_000
+
+
 class OpenAICompatibleProvider:
     """OpenAI-compatible chat-completion provider.
 
@@ -313,6 +344,8 @@ class OpenAICompatibleProvider:
         self._prices = prices if prices is not None else DEFAULT_PRICES
         self._usage_tracker = usage_tracker or UsageTracker(prices=self._prices)
         self._supports_openai_reasoning_effort = supports_openai_reasoning_effort
+        self._token_count_cache: Dict[tuple[str, str], int] = {}
+        self.safeguards = None
 
     async def create_chat_completion(
         self,
@@ -327,6 +360,11 @@ class OpenAICompatibleProvider:
 
         capabilities = self.capabilities_for_model(model)
         reasoning_effort = kwargs.get("reasoning_effort")
+        if self._supports_openai_reasoning_effort:
+            try:
+                validate_gpt6_reasoning_effort(model, reasoning_effort)
+            except ValueError as exc:
+                raise ModelProviderConfigurationError(str(exc)) from exc
         if reasoning_effort is not None and (
             not capabilities.supports_reasoning_effort
             or reasoning_effort not in capabilities.supported_reasoning_efforts
@@ -338,14 +376,26 @@ class OpenAICompatibleProvider:
             model=model,
             messages=messages,
             completion_token_limit=completion_token_limit,
+            **({"before_request": lambda: self.safeguards.reserve(model)}
+               if self.safeguards else {}),
             **kwargs,
         )
         self.record_response(model, response)
         return response
 
     def count_tokens(self, text: str, model_name: str) -> int:
-        """Count tokens with a provider-local fallback chain."""
+        """Count tokens with a provider-local fallback chain.
+
+        The prompt builder counts the same glossary, system prompt and context
+        examples again for every key, so tokenizer results are remembered per
+        provider instance. Whitespace-split fallback counts are not remembered.
+        """
         tokenizer_model_name = model_name.split(":", 1)[1] if ":" in model_name else model_name
+        cache = self._token_count_cache
+        cache_key = (tokenizer_model_name, text)
+        cached_count = cache.get(cache_key)
+        if cached_count is not None:
+            return cached_count
         try:
             encoding = tiktoken.encoding_for_model(tokenizer_model_name)
         except Exception:
@@ -358,9 +408,13 @@ class OpenAICompatibleProvider:
                     return len(text.split())
 
         try:
-            return len(encoding.encode(text))
+            token_count = len(encoding.encode(text))
         except Exception:
             return len(text.split())
+        if len(cache) >= _TOKEN_COUNT_CACHE_MAX_ENTRIES:
+            cache.clear()
+        cache[cache_key] = token_count
+        return token_count
 
     def estimate_run_cost(
         self,
@@ -511,6 +565,8 @@ class AiSuiteProvider(OpenAICompatibleProvider):
             messages=messages,
             completion_token_limit=completion_token_limit,
             retry_exception_types=(Exception,),
+            **({"before_request": lambda: self.safeguards.reserve(model)}
+               if self.safeguards else {}),
             **request_kwargs,
         )
         self.record_response(model, response)
@@ -549,6 +605,7 @@ def create_openai_compatible_provider(
     api_key: Optional[str],
     api_base_url: Optional[str],
     logger: logging.Logger,
+    safeguards: Any = None,
 ) -> OpenAICompatibleProvider:
     """Create an OpenAI-compatible provider from resolved credentials."""
     is_custom_endpoint = bool(api_base_url)
@@ -570,16 +627,20 @@ def create_openai_compatible_provider(
         logger.warning("Warning: OPENAI_API_KEY does not start with 'sk-'. This may be invalid.")
 
     client_kwargs: Dict[str, Any] = {"api_key": resolved_key}
+    if safeguards:
+        client_kwargs["max_retries"] = 0
     if api_base_url:
         client_kwargs["base_url"] = api_base_url
         logger.info("Using OpenAI-compatible endpoint: %s", api_base_url)
 
     client = AsyncOpenAI(**client_kwargs)
     logger.info("OpenAI-compatible model provider initialized successfully")
-    return OpenAICompatibleProvider(
+    provider = OpenAICompatibleProvider(
         client=client,
         supports_openai_reasoning_effort=not is_custom_endpoint,
     )
+    provider.safeguards = safeguards
+    return provider
 
 
 def create_aisuite_provider(
@@ -630,6 +691,7 @@ def create_model_provider(
     logger: logging.Logger,
     aisuite_provider_configs: Optional[Dict[str, Any]] = None,
     model_names: Sequence[str] = (),
+    safeguards: Any = None,
 ) -> ChatModelProvider:
     """Create the configured model provider backend."""
     normalized = normalize_model_provider_name(provider_name)
@@ -638,6 +700,7 @@ def create_model_provider(
             api_key=api_key,
             api_base_url=api_base_url,
             logger=logger,
+            **({"safeguards": safeguards} if safeguards else {}),
         )
     if normalized == "aisuite":
         provider_configs: Dict[str, Any] = dict(aisuite_provider_configs or {})
@@ -650,6 +713,13 @@ def create_model_provider(
             api_base_url=api_base_url,
             existing_config=openai_provider_config,
         )
+        if safeguards:
+            if any(_aisuite_provider_key_for_model(m, DEFAULT_AISUITE_PROVIDER)
+                   != "openai" for m in model_names):
+                raise ModelProviderConfigurationError(
+                    "Request safeguards currently require an OpenAI-compatible route."
+                )
+            openai_config["max_retries"] = 0
         if openai_config != openai_provider_config:
             provider_configs["openai"] = openai_config
             openai_provider_config = provider_configs["openai"]
@@ -663,7 +733,7 @@ def create_model_provider(
                 "OPENAI_API_KEY is required when AISuite routes bare or openai: models "
                 "to the default OpenAI API without a custom api_base_url."
             )
-        return create_aisuite_provider(
+        provider = create_aisuite_provider(
             provider_configs=provider_configs,
             logger=logger,
             default_provider=DEFAULT_AISUITE_PROVIDER,
@@ -671,6 +741,9 @@ def create_model_provider(
                 openai_provider_config.get("base_url")
             ),
         )
+        if safeguards:
+            provider.safeguards = safeguards
+        return provider
     raise ModelProviderConfigurationError(
         f"Unsupported model_provider '{provider_name}'. Supported values: openai_compatible, aisuite."
     )

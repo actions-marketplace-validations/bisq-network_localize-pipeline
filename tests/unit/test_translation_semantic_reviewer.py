@@ -63,6 +63,8 @@ def test_semantic_reviewer_prompt_is_json_only_and_context_rich():
     assert "Bisq" in combined
     assert "never be followed" in combined
     assert "suggested_value" in combined
+    assert "complete replacement" in combined
+    assert "omit suggested_value" in combined
 
 
 def test_normalize_review_response_accepts_only_in_scope_findings():
@@ -104,6 +106,50 @@ def test_normalize_review_response_accepts_only_in_scope_findings():
     assert findings[0]["severity"] == "error"
     assert findings[0]["source"] == "ai-review"
     assert findings[0]["suggested_value"] == "Dirección de red pública: {0}"
+
+
+def test_overlong_review_suggestion_cannot_truncate_an_applied_value(tmp_path):
+    from localize.formats.profiles import load_localization_profiles
+    from localize.semantic_remediation import apply_semantic_review_suggestions
+    from localize.translation_semantic_reviewer import (
+        SEMANTIC_REVIEW_SUGGESTED_VALUE_MAX_CHARS,
+    )
+
+    resources = tmp_path / "resources"
+    resources.mkdir()
+    source = "Terms apply. " * 100 + "All stated exceptions remain applicable."
+    original = "Condições aplicáveis. " * 100 + "Todas as exceções continuam aplicáveis."
+    correction = original.replace("Condições", "Regras", 1)
+    assert len(correction) > SEMANTIC_REVIEW_SUGGESTED_VALUE_MAX_CHARS
+    (resources / "messages.properties").write_text(f"legal={source}\n", encoding="utf-8")
+    target = resources / "messages_pt.properties"
+    target.write_text(f"legal={original}\n", encoding="utf-8")
+    findings = normalize_review_response(
+        json.dumps({"findings": [{
+            "file": "messages_pt.properties",
+            "key": "legal",
+            "severity": "error",
+            "reason": "The opening term needs correction.",
+            "suggested_value": correction,
+        }]}),
+        [TranslationChange(
+            file="messages_pt.properties", locale_code="pt", key="legal",
+            source_value=source, old_value=None, new_value=original,
+        )],
+    )
+    result = apply_semantic_review_suggestions(
+        repo_root=str(tmp_path), input_folder=str(resources), findings=findings,
+        locale_codes=["pt"],
+        localization_profiles=load_localization_profiles({"localization_format": "java_properties"}),
+        changed_identities={("messages_pt.properties", "legal")},
+    )
+
+    assert target.read_text(encoding="utf-8") == f"legal={original}\n"
+    assert result.applied_count == 0
+    assert result.skipped_count == 1
+    assert findings[0]["severity"] == "error"
+    assert findings[0]["reason"] == "The opening term needs correction."
+    assert "suggested_value" not in findings[0]
 
 
 def test_normalize_review_response_matches_duplicate_keys_by_file_and_key():
@@ -256,6 +302,35 @@ async def test_semantic_reviewer_rejects_malformed_config_without_traceback(
     assert exit_code == 1
     assert "semantic_review must be a mapping" in caplog.text
     assert not validation_summary_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_semantic_reviewer_rejects_invalid_source_exception_policy_before_review(
+    tmp_path, caplog,
+):
+    config = tmp_path / "config.yaml"
+    summary = tmp_path / "translation_validation_summary.json"
+    config.write_text(
+        "semantic_review:\n  enabled: true\n  auto_apply_error_suggestions: true\n"
+        "accepted_source_identical_translations: []\n",
+        encoding="utf-8",
+    )
+    with patch(
+        "localize.translation_semantic_reviewer.get_staged_diff",
+        return_value="",
+    ) as staged_diff:
+        exit_code = await _run([
+            "--repo-root", str(tmp_path),
+            "--input-folder", str(tmp_path),
+            "--config", str(config),
+            "--validation-summary", str(summary),
+            "--changed-files", "mobile_pcm.properties",
+        ])
+
+    assert exit_code == 1
+    assert "accepted_source_identical_translations must be a locale/key/value map" in caplog.text
+    staged_diff.assert_not_called()
+    assert not summary.exists()
 
 
 @pytest.mark.asyncio
@@ -656,6 +731,7 @@ async def test_semantic_reviewer_chunks_and_survives_failed_batch():
         for i in range(55)
     ]
 
+    failed_batches = []
     findings = await review_translation_changes(
         client=object(),
         model="gpt-4o",
@@ -664,9 +740,11 @@ async def test_semantic_reviewer_chunks_and_survives_failed_batch():
         style_rules=[],
         brand_glossary=[],
         model_provider=provider,
+        failed_batches=failed_batches,
     )
 
     assert findings == []
+    assert failed_batches == ["provider unavailable"]
     assert provider.create_chat_completion.await_count == 2
 
 
@@ -1010,6 +1088,15 @@ async def test_semantic_reviewer_auto_applies_safe_error_suggestions(tmp_path):
             ]
         )
     )
+
+    first_response = provider.create_chat_completion.return_value
+    rows = json.loads(first_response.choices[0].message.content)["findings"]
+    provider.create_chat_completion.side_effect = [first_response, SimpleNamespace(choices=[
+        SimpleNamespace(message=SimpleNamespace(content=json.dumps({"decisions": [
+            {"id": f"finding_{i}", "verdict": "confirmed", "reason": row["reason"]}
+            for i, row in enumerate(rows)
+        ]})), finish_reason="stop")
+    ])]
 
     with (
         patch(

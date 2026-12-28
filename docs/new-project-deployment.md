@@ -140,9 +140,43 @@ not build inputs and are not stored in image layers.
 
 ## 5. Build
 
+Production images may contain only code that is merged into upstream `main`.
+Check out a merged commit, then build through the deployment gate:
+
 ```bash
-docker compose --env-file docker/.env -f docker/docker-compose.yml build
+scripts/deploy-build.sh
 ```
+
+The script refuses to build when:
+
+- the `origin` remote is not `bisq-network/localize-pipeline` on `github.com`
+  over `https` or `ssh` (a remote that still uses the repository's former name
+  under `bisq-network` is accepted; local paths and other hosts are refused);
+- the checkout has uncommitted or untracked files, or tracked files flagged
+  `skip-worktree` or `assume-unchanged`;
+- `docker/.env` sets `LOCALIZE_ALLOW_UNVERIFIED_IMAGE`;
+- a fresh fetch shows that the commit is not merged into upstream `main`.
+
+It then exports the commit with `git archive`, builds the image from that clean
+copy with `docker compose ... build`, and records the commit in the image.
+Ignored or hidden local files never enter the image. The container entrypoint
+refuses to run an image without the record, so an image built with a plain
+`docker compose build` cannot start a production run. Extra arguments, such as
+`--no-cache`, are passed to `docker compose build`. To check a commit without
+building, run `scripts/deploy-build.sh --check-only`.
+
+A rollback to an earlier merged commit passes the check. Commits and images
+from before this gate do not check the record at run time, so roll back only to
+commits that contain `scripts/deploy-build.sh`, and retire older rollback
+images once a gated image runs. In a shallow clone, run
+`git fetch --unshallow origin` before a rollback.
+
+Profiles, `config.yaml`, `config-mobile.yaml` and Compose override files are
+mounted at run time and are not part of the image, so local changes to them do
+not block the build. If the upstream remote has another name, set
+`DEPLOY_REMOTE`. If the checkout reaches GitHub through an SSH host alias, add
+the alias to `DEPLOY_ALLOWED_HOSTS`. A deployment of another repository sets
+`DEPLOY_EXPECTED_REPOSITORY` to its `owner/name`.
 
 The image build does not read the deploy key, signing key, or project profiles.
 Compose supplies the keys as runtime secrets and bind-mounts the selected
@@ -155,7 +189,7 @@ repository-managing entrypoint:
 
 ```bash
 docker compose --env-file docker/.env -f docker/docker-compose.yml run -T --rm \
-  --no-deps --entrypoint python3.11 translator \
+  --no-deps --entrypoint python3 translator \
   -m localize.cli formats
 ```
 
@@ -176,6 +210,14 @@ No further processing needed. Exiting gracefully.
 ```
 
 If translations changed, expect a branch and PR in the configured upstream repo.
+
+Transifex imports retry recognized temporary failures (HTTP 429, 500, 502, 503,
+504 and selected transport errors) up to three attempts. Delays are 30–40 and
+60–70 seconds; all attempts and delays share `TX_PULL_TIMEOUT` (default 3600
+seconds), with up to ten additional seconds to kill an unresponsive process.
+Authentication, configuration and unknown errors stop immediately. Each attempt
+retains its output in `logs/transifex-pull.*`. Exhausted or incomplete imports
+exit unsuccessfully before AI processing and do not send a success heartbeat.
 
 ## 7. Schedule Cron
 
@@ -209,13 +251,17 @@ More detail: [docs/maintenance/disk-space-management.md](maintenance/disk-space-
 
 ## Operational Checks
 
-- `git status` in the pipeline repo should be clean before deploys.
+- Deploy only commits that are merged into upstream `main`. Build every
+  production image with `scripts/deploy-build.sh`.
 - Rebuild after changes to `localize/`, `requirements.txt`, or Docker files.
 - Profile config and glossary changes are bind-mounted and take effect on the
   next container run without rebuilding the image.
 - Run a manual `docker compose ... run -T --rm translator` after rebuilds.
 - Keep deploy keys and tokens scoped to the target repository.
 - Rotate keys periodically.
+- Keep `logs/run_safeguards.sqlite3` across rebuilds and recovery. It holds
+  the rolling request count and accepted checkpoints; see
+  [run safeguards](run-safeguards.md).
 
 ### Reviewed source-identical translations
 
@@ -251,3 +297,31 @@ This does not add new semantic policy: configure rules for the invariants your
 project needs. Empty rule configurations skip source enumeration. The standalone
 `localize quality-gate --source-diff-base` interface and format/layout behavior are
 described in [the Action guide](github-action.md).
+
+### Semantic-review failures
+
+A nonempty semantic review receives one confirmation pass against the original
+source and target before its findings can block processing or authorize a
+correction. Both candidate and confirmed findings are retained in the application
+log. Clean reviews use `{"findings": []}` and need no confirmation request.
+Genuine defects remain findings, and invalid, truncated or out-of-scope responses
+remain failures. Confirmation is bounded to one extra provider request per
+flagged batch; it never retries until a clean result appears.
+
+When investigating a repeated stop, compare the running image and its source
+revision with the intended release. A merged fix is not deployed until the image
+contains it. Preserve the failed report, validate the candidate, retain a rollback
+image, then verify an ordinary run's exit and heartbeat. A pending-PR skip does
+not demonstrate that translation processing succeeded.
+
+Confirmation uses a separate `decisions` schema with an explicit `confirmed` or
+`rejected` verdict for every candidate id. Missing, duplicate or unknown ids,
+invalid verdicts and blank reasons fail closed; severity labels are not accepted
+as confirmation decisions. Rejected claims remain in diagnostics and are never
+removed by matching prose such as "no issue".
+
+Malformed, truncated or out-of-scope semantic responses receive at most one
+contract-repair request per review phase, with unchanged source and target
+values. A second invalid response leaves the batch unvalidated. Valid findings
+are never retried for a cleaner verdict; confirmed defects still block. Every
+repair uses the same provider and counts against any configured request budget.
